@@ -599,4 +599,37 @@ defmodule DebouncerTest do
     assert dr1 - dr0 == 0
     assert tr1 - tr0 == 0
   end
+
+  test "nil key cleans up worker and monitor so subsequent calls still execute" do
+    parent = self()
+
+    Debouncer.immediate(nil, fn -> send(parent, {:nil_run, 1}) end, 0)
+    assert_receive {:nil_run, 1}, 200
+    assert :ok = Debouncer.await(nil, 200)
+    Debouncer.sync()
+    assert Debouncer.worker(nil) == nil
+
+    Debouncer.immediate(nil, fn -> send(parent, {:nil_run, 2}) end, 0)
+    assert_receive {:nil_run, 2}, 200
+    assert :ok = Debouncer.await(nil, 200)
+    assert Debouncer.worker(nil) == nil
+  end
+
+  test "sync executes Timer.sync from caller rather than blocking Debouncer" do
+    deb_pid = Process.whereis(Debouncer)
+    timer_pid = Process.whereis(Debouncer.Timer)
+    caller = self()
+
+    :erlang.trace(deb_pid, true, [:send, {:tracer, caller}])
+
+    try do
+      assert :ok = Debouncer.sync()
+    after
+      :erlang.trace(deb_pid, false, [:send])
+    end
+
+    # Prove Debouncer never sends {:sync, _, _} to Debouncer.Timer (eliminating the
+    # bidirectional call cycle with Debouncer.Timer.reconcile/3 calling Debouncer).
+    refute_receive {:trace, ^deb_pid, :send, {:sync, _, _}, ^timer_pid}, 50
+  end
 end

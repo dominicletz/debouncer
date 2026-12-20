@@ -123,8 +123,7 @@ defmodule Debouncer.Timer do
       {:schedule, calltime, key} ->
         schedule_key(deadlines_table, keys_table, calltime, key)
 
-      {:reschedule, key, old_ts, new_ts} ->
-        remove_key(deadlines_table, keys_table, old_ts, key)
+      {:reschedule, key, _old_ts, new_ts} ->
         schedule_key(deadlines_table, keys_table, new_ts, key)
 
       {:cancel, key} ->
@@ -196,11 +195,6 @@ defmodule Debouncer.Timer do
       [] ->
         :ok
     end
-  end
-
-  defp remove_key(deadlines_table, keys_table, calltime, key) do
-    :ets.delete(keys_table, key)
-    remove_bucket(deadlines_table, calltime, key)
   end
 
   defp next_timeout_ms(deadlines_table) do

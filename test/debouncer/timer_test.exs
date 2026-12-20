@@ -197,4 +197,32 @@ defmodule Debouncer.TimerTest do
     assert :ok = DebouncerTimer.sync(timer)
     refute :sync_key in DebouncerTimer.scheduled_keys(deadlines_table)
   end
+
+  test "stale reschedule does not duplicate or orphan keys in deadlines_table", %{
+    timer: timer,
+    deadlines_table: deadlines_table
+  } do
+    key = :stale_resched_key
+    now = System.monotonic_time(:millisecond)
+
+    # Simulate reconcile having already placed key at new_ts before a stale reschedule arrives
+    send(timer, {:schedule, now + 100, key})
+    send(timer, {:reschedule, key, now + 50, now + 100})
+    DebouncerTimer.sync(timer)
+
+    assert DebouncerTimer.scheduled_keys(deadlines_table) == [key]
+    assert_receive {:due, ts, [^key]}, 300
+    assert ts == now + 100
+    refute_receive {:due, _, _}, 100
+
+    # Simulate reconcile having placed key at a third timestamp before a stale reschedule arrives
+    send(timer, {:schedule, now + 5_000, key})
+    send(timer, {:reschedule, key, now + 200, now + 300})
+    DebouncerTimer.sync(timer)
+
+    assert DebouncerTimer.scheduled_keys(deadlines_table) == [key]
+    assert_receive {:due, ts2, [^key]}, 600
+    assert ts2 == now + 300
+    refute_receive {:due, _, _}, 100
+  end
 end

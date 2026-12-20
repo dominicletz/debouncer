@@ -197,6 +197,7 @@ defmodule Debouncer do
   """
   def sync do
     GenServer.call(__MODULE__, :sync)
+    Debouncer.Timer.sync()
   end
 
   @doc """
@@ -288,7 +289,6 @@ defmodule Debouncer do
   end
 
   def handle_call(:sync, _from, state) do
-    Debouncer.Timer.sync()
     {:reply, :ok, state}
   end
 
@@ -316,13 +316,13 @@ defmodule Debouncer do
         {:DOWN, ref, :process, end_pid, _reason},
         deb = %Debouncer{workers: workers, worker_monitors: worker_monitors}
       ) do
-    with {key, worker_monitors} when key != nil <- Map.pop(worker_monitors, ref),
+    with {:ok, key} <- Map.fetch(worker_monitors, ref),
+         worker_monitors = Map.delete(worker_monitors, ref),
          deb = %Debouncer{deb | worker_monitors: worker_monitors},
          {{^end_pid, fun, repeat?}, workers} <- Map.pop(workers, key) do
-      deb = %Debouncer{deb | workers: workers}
-      {:noreply, maybe_repeat(deb, key, fun, repeat?)}
+      {:noreply, maybe_repeat(%Debouncer{deb | workers: workers}, key, fun, repeat?)}
     else
-      {nil, _} -> {:noreply, deb}
+      :error -> {:noreply, deb}
       _ -> {:noreply, %Debouncer{deb | worker_monitors: Map.delete(worker_monitors, ref)}}
     end
   end
