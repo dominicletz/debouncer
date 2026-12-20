@@ -267,4 +267,336 @@ defmodule DebouncerTest do
   def incr do
     incr(1)
   end
+
+  defp wait_for_process(name, timeout_ms \\ 1_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_process(name, deadline)
+  end
+
+  defp do_wait_for_process(name, deadline) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) ->
+        pid
+
+      nil ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("timed out waiting for #{inspect(name)} to restart")
+        else
+          Process.sleep(5)
+          do_wait_for_process(name, deadline)
+        end
+    end
+  end
+
+  test "cancel clears a queued repeat execution while worker is running (delay)" do
+    parent = self()
+    key = reset()
+
+    Debouncer.delay(
+      key,
+      fn ->
+        send(parent, {:started, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end,
+      20
+    )
+
+    assert_receive {:started, worker_pid}, 200
+
+    # Schedule a second call while the first worker is still running so repeat? becomes true
+    Debouncer.delay(key, fn -> send(parent, :should_not_run) end, 20)
+    Process.sleep(60)
+    Debouncer.sync()
+
+    # Cancel before releasing the first worker
+    Debouncer.cancel(key)
+    Debouncer.sync()
+
+    send(worker_pid, :release)
+    assert :ok = Debouncer.await(key, 500)
+    refute_receive :should_not_run, 150
+  end
+
+  test "cancel clears a queued repeat execution while worker is running (immediate)" do
+    parent = self()
+    key = reset()
+
+    Debouncer.immediate(
+      key,
+      fn ->
+        send(parent, {:started, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end,
+      20
+    )
+
+    assert_receive {:started, worker_pid}, 200
+
+    # Second immediate call fires after 20ms into repeat? = true while worker is blocked
+    Debouncer.immediate(key, fn -> send(parent, :should_not_run) end, 20)
+    Process.sleep(60)
+    Debouncer.sync()
+
+    Debouncer.cancel(key)
+    Debouncer.sync()
+
+    send(worker_pid, :release)
+    assert :ok = Debouncer.await(key, 500)
+    refute_receive :should_not_run, 150
+  end
+
+  test "apply updates stall timeout on subsequent calls" do
+    parent = self()
+    key = reset()
+
+    Debouncer.apply(key, fn -> send(parent, {:fired, 1}) end, 150)
+    Process.sleep(30)
+    Debouncer.apply(key, fn -> send(parent, {:fired, 2}) end, 600)
+
+    # First window still fires around 150ms
+    assert_receive {:fired, 2}, 400
+
+    # Subsequent event during the new 600ms stall window must wait for ~600ms, not 150ms
+    Debouncer.apply(key, fn -> send(parent, {:fired, 3}) end, 600)
+    refute_receive {:fired, 3}, 300
+    assert_receive {:fired, 3}, 600
+    Debouncer.cancel(key)
+    Debouncer.sync()
+  end
+
+  test "negative timeouts are rejected and zero timeout executes" do
+    assert_raise FunctionClauseError, fn -> Debouncer.apply(:neg, fn -> :ok end, -1) end
+    assert_raise FunctionClauseError, fn -> Debouncer.immediate(:neg, fn -> :ok end, -1) end
+    assert_raise FunctionClauseError, fn -> Debouncer.immediate2(:neg, fn -> :ok end, -1) end
+    assert_raise FunctionClauseError, fn -> Debouncer.delay(:neg, fn -> :ok end, -1) end
+    assert_raise FunctionClauseError, fn -> Debouncer.immediate(&incr/0, -1) end
+    assert_raise FunctionClauseError, fn -> Debouncer.immediate({__MODULE__, :incr, [1]}, -1) end
+
+    parent = self()
+    key = reset()
+    Debouncer.apply(key, fn -> send(parent, :zero_fired) end, 0)
+    assert_receive :zero_fired, 200
+    assert :ok = Debouncer.await(key, 200)
+  end
+
+  test "sync makes events immediately consistent without polling" do
+    key = {:sync_test, make_ref()}
+    Debouncer.delay(key, fn -> :ok end, 5_000)
+    assert :ok = Debouncer.sync()
+    assert key in Debouncer.events()
+
+    Debouncer.cancel(key)
+    assert :ok = Debouncer.sync()
+    refute key in Debouncer.events()
+  end
+
+  test "await waits for active worker, returns ok when idle, and times out when busy" do
+    parent = self()
+    key = {:await_test, make_ref()}
+
+    assert :ok = Debouncer.await(key, 50)
+
+    Debouncer.immediate(
+      key,
+      fn ->
+        send(parent, {:started, self()})
+
+        receive do
+          :finish -> send(parent, :done)
+        end
+      end,
+      5_000
+    )
+
+    assert_receive {:started, worker_pid}, 200
+    assert {:error, :timeout} = Debouncer.await(key, 30)
+
+    send(worker_pid, :finish)
+    assert :ok = Debouncer.await(key, 500)
+    assert_received :done
+    assert Debouncer.worker(key) == nil
+
+    Debouncer.cancel(key)
+    Debouncer.sync()
+  end
+
+  test "cancel_all clears all scheduled events and queued repeats" do
+    parent = self()
+    k1 = {:cancel_all, 1, make_ref()}
+    k2 = {:cancel_all, 2, make_ref()}
+    k3 = {:cancel_all, 3, make_ref()}
+
+    Debouncer.delay(k1, fn -> send(parent, :k1) end, 500)
+    Debouncer.apply(k2, fn -> send(parent, :k2) end, 500)
+
+    Debouncer.delay(
+      k3,
+      fn ->
+        send(parent, {:k3_started, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end,
+      20
+    )
+
+    assert_receive {:k3_started, worker_pid}, 200
+    Debouncer.delay(k3, fn -> send(parent, :k3_repeat) end, 20)
+    Process.sleep(60)
+    Debouncer.sync()
+
+    Debouncer.cancel_all()
+    Debouncer.sync()
+    assert Debouncer.events() == []
+
+    send(worker_pid, :release)
+    assert :ok = Debouncer.await(k3, 500)
+    refute_receive :k1, 600
+    refute_receive :k2, 10
+    refute_receive :k3_repeat, 10
+  end
+
+  test "worker crash is isolated, cleans up workers, and still runs queued repeat" do
+    parent = self()
+    key = {:crash_test, make_ref()}
+    Debouncer.cancel_all()
+    Debouncer.sync()
+
+    deb_pid = Process.whereis(Debouncer)
+
+    Debouncer.delay(
+      key,
+      fn ->
+        send(parent, {:crash_started, self()})
+
+        receive do
+          :boom -> raise "worker boom"
+        end
+      end,
+      20
+    )
+
+    assert_receive {:crash_started, worker_pid}, 200
+    Debouncer.delay(key, fn -> send(parent, :recovered_repeat) end, 20)
+    Process.sleep(60)
+
+    send(worker_pid, :boom)
+    assert_receive :recovered_repeat, 500
+    assert :ok = Debouncer.await(key, 500)
+    assert Process.whereis(Debouncer) == deb_pid
+    assert Debouncer.worker(key) == nil
+  end
+
+  test "Debouncer restart clears stale schedules from Debouncer.Timer" do
+    key = {:stale_after_restart, make_ref()}
+    Debouncer.apply(key, fn -> :ok end, 30_000)
+    Debouncer.sync()
+    assert key in Debouncer.events()
+
+    old_pid = Process.whereis(Debouncer)
+    ref = Process.monitor(old_pid)
+    Process.exit(old_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^old_pid, _}, 1_000
+
+    new_pid = wait_for_process(Debouncer)
+    assert new_pid != old_pid
+    Debouncer.sync()
+    assert Debouncer.events() == []
+  end
+
+  test "Debouncer.Timer restart under concurrent traffic does not crash Debouncer" do
+    Debouncer.cancel_all()
+    Debouncer.sync()
+
+    deb_pid = Process.whereis(Debouncer)
+    stop_ref = make_ref()
+    parent = self()
+
+    sender =
+      spawn_link(fn ->
+        loop = fn loop, i ->
+          receive do
+            {:stop, ^stop_ref} -> send(parent, {:stopped, stop_ref})
+          after
+            0 ->
+              key = {:churn_restart, rem(i, 20)}
+              Debouncer.apply(key, fn -> :ok end, 10_000)
+              if rem(i, 3) == 0, do: Debouncer.cancel(key)
+              loop.(loop, i + 1)
+          end
+        end
+
+        loop.(loop, 0)
+      end)
+
+    timer_pid = Process.whereis(Debouncer.Timer)
+    ref = Process.monitor(timer_pid)
+    Process.exit(timer_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^timer_pid, _}, 1_000
+
+    wait_for_process(Debouncer.Timer)
+    send(sender, {:stop, stop_ref})
+    assert_receive {:stopped, ^stop_ref}, 1_000
+
+    Debouncer.sync()
+    assert Process.whereis(Debouncer) == deb_pid
+    assert is_pid(Process.whereis(Debouncer.Timer))
+
+    Debouncer.cancel_all()
+    Debouncer.sync()
+  end
+
+  test "empirical efficiency: sequential worker churn with pending events avoids forced GC" do
+    on_exit(fn ->
+      Debouncer.cancel_all()
+      Debouncer.sync()
+    end)
+
+    Debouncer.cancel_all()
+    Debouncer.sync()
+
+    deb_pid = Process.whereis(Debouncer)
+    parent = self()
+
+    for i <- 1..1_000 do
+      Debouncer.apply({:perf_bg, i}, fn -> :ok end, 60_000)
+    end
+
+    Debouncer.sync()
+
+    {:reductions, r0} = :erlang.process_info(deb_pid, :reductions)
+
+    for i <- 1..500 do
+      Debouncer.immediate({:perf_churn, i}, fn -> send(parent, {:perf_done, i}) end, 60_000)
+      assert_receive {:perf_done, ^i}, 1_000
+    end
+
+    Debouncer.sync()
+    {:reductions, r1} = :erlang.process_info(deb_pid, :reductions)
+    reductions = r1 - r0
+
+    assert reductions < 200_000,
+           "expected < 200_000 Debouncer reductions for 500 workers, got #{reductions}"
+
+    # Verify idle reductions remain zero after the last worker :DOWN and sync settle
+    assert :ok = Debouncer.await({:perf_churn, 500}, 1_000)
+    Debouncer.sync()
+    Process.sleep(50)
+    timer_pid = Process.whereis(Debouncer.Timer)
+    {:reductions, dr0} = :erlang.process_info(deb_pid, :reductions)
+    {:reductions, tr0} = :erlang.process_info(timer_pid, :reductions)
+    Process.sleep(300)
+    {:reductions, dr1} = :erlang.process_info(deb_pid, :reductions)
+    {:reductions, tr1} = :erlang.process_info(timer_pid, :reductions)
+
+    assert dr1 - dr0 == 0
+    assert tr1 - tr0 == 0
+  end
 end

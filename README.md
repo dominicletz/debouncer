@@ -4,8 +4,8 @@ Debouncer module to reduce frequency of function calls to alerts, updates and si
 
 * `apply()`      - For delayed triggers, e.g. to trigger an __autocomplete__ action
 * `immediate()`  - For reducing frequency of events, the first event per interval is delivered immediately, e.g. trigger __data processing tasks__ 
-* `immediate2()` - Similiar to immediate but never delays events, either forwards them or ignores them, e.g. to trigger __alert emails__ 
-* `delay()`      - Only triggers an event after the timeout period, any further event delays the trigger. E.g. to detect data streams that __ended actvitiy__ 
+* `immediate2()` - Similar to immediate but never delays events, either forwards them or ignores them, e.g. to trigger __alert emails__ 
+* `delay()`      - Only triggers an event after the timeout period, any further event delays the trigger. E.g. to detect data streams that __ended activity__ 
 
 ## Usage Example
 
@@ -69,16 +69,13 @@ Debouncer.immediate({__MODULE__, :later, []})
 # Call later() function immediately with 1 second debounce:
 Debouncer.immediate({__MODULE__, :later, []}, 1_000)
 
-# Same but in using method binding
-Debouncer.immediate(&later/0, 1_000)
-
-# Same but in using method binding
+# Same but using function capture
 Debouncer.immediate(&later/0, 1_000)
 ```
 
 **NOTE**
 
-Do not use in-place fun definitions can not be used in the shorthand, as those create a different key on every.
+In-place function definitions cannot be used in the shorthand, as those create a different key on every call.
 
 Example:
 
@@ -103,6 +100,10 @@ end
 The docs can be found at [https://hexdocs.pm/debouncer](https://hexdocs.pm/debouncer).
 
 ## Remarks
+
+* **Worker execution model:** Callbacks run in a separate unlinked process. Inside a callback, `self()` is the worker pid rather than the caller — capture `pid = self()` outside the closure if you need to message the calling process. Exceptions inside a callback are isolated from `Debouncer`.
+* **Per-key serialization:** At most one worker runs at a time per key. Distinct keys execute concurrently (cross-key concurrency is not bounded).
+* **Synchronization & test helpers:** Use `Debouncer.sync/0` to wait until prior calls have been applied to the scheduler, `Debouncer.await/2` to wait for an active worker on a key to finish, and `Debouncer.cancel_all/0` to clear pending schedules and queued repeats.
 
 Scheduling uses a dedicated timer process that sleeps with `receive after` until the next deadline (or until a new event is scheduled). There is no fixed polling interval, so idle systems incur no timer wakeups and short timeouts fire with millisecond precision.
 
