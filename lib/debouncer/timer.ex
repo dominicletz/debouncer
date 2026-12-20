@@ -20,32 +20,93 @@ defmodule Debouncer.Timer do
     deadlines_table = Keyword.get(opts, :deadlines_table, @deadlines)
     keys_table = Keyword.get(opts, :keys_table, @keys)
 
-    pid =
-      spawn_link(fn ->
-        init_tables(deadlines_table, keys_table)
-        reconcile(debouncer)
-        loop(debouncer, deadlines_table, keys_table)
-      end)
+    {:ok, pid} =
+      :proc_lib.start_link(__MODULE__, :init, [
+        self(),
+        debouncer,
+        name,
+        deadlines_table,
+        keys_table
+      ])
 
-    Process.register(pid, name)
     {:ok, pid}
   end
 
+  @doc false
+  def init(parent, debouncer, name, deadlines_table, keys_table) do
+    init_tables(deadlines_table, keys_table)
+
+    if is_atom(name) and name != nil do
+      Process.register(self(), name)
+    end
+
+    reconcile(debouncer, deadlines_table, keys_table)
+    :proc_lib.init_ack(parent, {:ok, self()})
+    loop(debouncer, deadlines_table, keys_table)
+  end
+
   def schedule(calltime, key) do
-    send(__MODULE__, {:schedule, calltime, key})
+    safe_send(__MODULE__, {:schedule, calltime, key})
   end
 
   def cancel(key) do
-    send(__MODULE__, {:cancel, key})
+    safe_send(__MODULE__, {:cancel, key})
   end
 
   def reschedule(key, old_ts, new_ts) do
-    send(__MODULE__, {:reschedule, key, old_ts, new_ts})
+    safe_send(__MODULE__, {:reschedule, key, old_ts, new_ts})
+  end
+
+  def clear(timer \\ __MODULE__) do
+    safe_send(timer, :clear)
+  end
+
+  def sync(timer \\ __MODULE__) do
+    pid =
+      cond do
+        is_pid(timer) -> timer
+        is_atom(timer) -> Process.whereis(timer)
+      end
+
+    case pid do
+      nil ->
+        :ok
+
+      pid ->
+        mref = Process.monitor(pid)
+        ref = make_ref()
+        send(pid, {:sync, self(), ref})
+
+        receive do
+          {:synced, ^ref} ->
+            Process.demonitor(mref, [:flush])
+            :ok
+
+          {:DOWN, ^mref, :process, ^pid, _reason} ->
+            :ok
+        end
+    end
   end
 
   def scheduled_keys(deadlines_table \\ @deadlines) do
-    :ets.tab2list(deadlines_table)
-    |> Enum.flat_map(fn {_ts, keys} -> keys end)
+    :ets.select(deadlines_table, [{{:_, :"$1"}, [], [:"$1"]}])
+    |> :lists.append()
+  end
+
+  defp safe_send(target, msg) when is_pid(target) do
+    send(target, msg)
+    :ok
+  end
+
+  defp safe_send(target, msg) when is_atom(target) do
+    case Process.whereis(target) do
+      nil ->
+        :ok
+
+      pid ->
+        send(pid, msg)
+        :ok
+    end
   end
 
   defp init_tables(deadlines_table, keys_table) do
@@ -62,12 +123,18 @@ defmodule Debouncer.Timer do
       {:schedule, calltime, key} ->
         schedule_key(deadlines_table, keys_table, calltime, key)
 
-      {:reschedule, key, old_ts, new_ts} ->
-        remove_key(deadlines_table, keys_table, old_ts, key)
+      {:reschedule, key, _old_ts, new_ts} ->
         schedule_key(deadlines_table, keys_table, new_ts, key)
 
       {:cancel, key} ->
         cancel_key(deadlines_table, keys_table, key)
+
+      :clear ->
+        :ets.delete_all_objects(deadlines_table)
+        :ets.delete_all_objects(keys_table)
+
+      {:sync, from, ref} ->
+        send(from, {:synced, ref})
     after
       next_timeout_ms(deadlines_table) ->
         fire_due(debouncer, deadlines_table, keys_table)
@@ -76,25 +143,47 @@ defmodule Debouncer.Timer do
     loop(debouncer, deadlines_table, keys_table)
   end
 
-  defp reconcile(debouncer) when is_atom(debouncer) do
+  defp reconcile(debouncer, deadlines_table, keys_table) when is_atom(debouncer) do
     case GenServer.whereis(debouncer) do
-      nil ->
-        :ok
-
-      _ ->
-        debouncer
-        |> GenServer.call(:pending_schedules)
-        |> Enum.each(fn {key, calltime} ->
-          schedule_key(@deadlines, @keys, calltime, key)
-        end)
+      nil -> :ok
+      pid -> do_reconcile(pid, deadlines_table, keys_table)
     end
   end
 
-  defp reconcile(_debouncer), do: :ok
+  defp reconcile(debouncer, deadlines_table, keys_table) when is_pid(debouncer) do
+    if Process.alive?(debouncer) do
+      do_reconcile(debouncer, deadlines_table, keys_table)
+    else
+      :ok
+    end
+  end
+
+  defp reconcile(_debouncer, _deadlines_table, _keys_table), do: :ok
+
+  defp do_reconcile(pid, deadlines_table, keys_table) do
+    pid
+    |> GenServer.call(:pending_schedules)
+    |> Enum.each(fn {key, calltime} ->
+      schedule_key(deadlines_table, keys_table, calltime, key)
+    end)
+  catch
+    :exit, _ -> :ok
+  end
 
   defp schedule_key(deadlines_table, keys_table, calltime, key) do
-    :ets.insert(keys_table, {key, calltime})
-    insert_bucket(deadlines_table, calltime, key)
+    case :ets.lookup(keys_table, key) do
+      [{^key, ^calltime}] ->
+        :ok
+
+      [{^key, old_ts}] ->
+        remove_bucket(deadlines_table, old_ts, key)
+        :ets.insert(keys_table, {key, calltime})
+        insert_bucket(deadlines_table, calltime, key)
+
+      [] ->
+        :ets.insert(keys_table, {key, calltime})
+        insert_bucket(deadlines_table, calltime, key)
+    end
   end
 
   defp cancel_key(deadlines_table, keys_table, key) do
@@ -106,11 +195,6 @@ defmodule Debouncer.Timer do
       [] ->
         :ok
     end
-  end
-
-  defp remove_key(deadlines_table, keys_table, calltime, key) do
-    :ets.delete(keys_table, key)
-    remove_bucket(deadlines_table, calltime, key)
   end
 
   defp next_timeout_ms(deadlines_table) do

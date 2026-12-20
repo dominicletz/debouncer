@@ -11,13 +11,16 @@ defmodule Debouncer.Bench do
 
     idle = measure_idle()
     latency = measure_latency()
+    churn = measure_churn()
     smoke = functional_smoke()
 
-    print_table(idle, latency, smoke)
+    print_table(idle, latency, churn, smoke)
   end
 
   defp implementation do
-    if Process.whereis(Debouncer.Timer), do: "event-driven (Debouncer.Timer)", else: "polling (:tick)"
+    if Process.whereis(Debouncer.Timer),
+      do: "event-driven (Debouncer.Timer)",
+      else: "polling (:tick)"
   end
 
   defp measure_idle do
@@ -53,10 +56,14 @@ defmodule Debouncer.Bench do
         key = {:bench, i}
         scheduled_at = System.monotonic_time(:millisecond)
 
-        Debouncer.apply(key, fn ->
-          fired_at = System.monotonic_time(:millisecond)
-          send(parent, {:fired, key, fired_at})
-        end, @timeout_ms)
+        Debouncer.apply(
+          key,
+          fn ->
+            fired_at = System.monotonic_time(:millisecond)
+            send(parent, {:fired, key, fired_at})
+          end,
+          @timeout_ms
+        )
 
         receive do
           {:fired, ^key, fired_at} -> fired_at - (scheduled_at + @timeout_ms)
@@ -105,7 +112,48 @@ defmodule Debouncer.Bench do
     end
   end
 
-  defp print_table(idle, latency, smoke) do
+  defp measure_churn do
+    debouncer = Process.whereis(Debouncer)
+    parent = self()
+
+    for i <- 1..1_000 do
+      Debouncer.apply({:bench_bg, i}, fn -> :ok end, 60_000)
+    end
+
+    Debouncer.sync()
+
+    {_, r0} = :erlang.process_info(debouncer, :reductions)
+    t0 = System.monotonic_time(:microsecond)
+
+    for i <- 1..500 do
+      Debouncer.immediate({:bench_churn, i}, fn -> send(parent, {:churn_done, i}) end, 60_000)
+
+      receive do
+        {:churn_done, ^i} -> :ok
+      end
+    end
+
+    Debouncer.sync()
+    t1 = System.monotonic_time(:microsecond)
+    {_, r1} = :erlang.process_info(debouncer, :reductions)
+
+    events_count = length(Debouncer.events())
+    e0 = System.monotonic_time(:microsecond)
+    for _ <- 1..200, do: Debouncer.events()
+    e1 = System.monotonic_time(:microsecond)
+
+    Debouncer.cancel_all()
+    Debouncer.sync()
+
+    %{
+      churn_ms: Float.round((t1 - t0) / 1000, 2),
+      reductions: r1 - r0,
+      events_ms: Float.round((e1 - e0) / 1000, 2),
+      events_count: events_count
+    }
+  end
+
+  defp print_table(idle, latency, churn, smoke) do
     timer_row =
       case idle.timer do
         nil -> "| Idle Timer reductions     | n/a (polling) |"
@@ -122,6 +170,9 @@ defmodule Debouncer.Bench do
     | Latency p50 slack (ms)    | #{latency.p50} |
     | Latency p95 slack (ms)    | #{latency.p95} |
     | Latency max slack (ms)    | #{latency.max} |
+    | Churn 500 workers (ms)    | #{churn.churn_ms} |
+    | Churn Debouncer reductions| #{churn.reductions} |
+    | events() x200 (ms) (#{churn.events_count}) | #{churn.events_ms} |
     | Smoke test counter        | #{smoke} |
     """)
   end
