@@ -97,7 +97,7 @@ def deps do
 end
 ```
 
-The docs can be found at [https://hexdocs.pm/debouncer](https://hexdocs.pm/debouncer).
+The docs can be found at [https://hexdocs.pm/debouncer](https://hexdocs.pm/debouncer). See [UPGRADING.md](UPGRADING.md) for v1.1.0 upgrade notes and migration guidance.
 
 ## Remarks
 

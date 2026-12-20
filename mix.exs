@@ -22,7 +22,7 @@ defmodule Debouncer.MixProject do
       docs: [
         # The main page in the docs
         main: "Debouncer",
-        extras: ["README.md"]
+        extras: ["README.md", "UPGRADING.md"]
       ],
       aliases: [
         bench: ["run bench/timer_comparison.exs"],
