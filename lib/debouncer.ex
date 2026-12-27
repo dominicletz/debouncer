@@ -54,18 +54,7 @@ defmodule Debouncer do
   """
   def immediate(key, fun \\ nil, timeout \\ 5000) when is_integer(timeout) and timeout >= 0 do
     {fun, timeout} = ensure_function(key, fun, timeout)
-
-    do_cast(fn deb = %Debouncer{events: events} ->
-      case Map.get(events, key) do
-        nil ->
-          new_event(deb, key, nil, timeout, timeout)
-          |> execute(key, fun)
-
-        {calltime, _fun, _timeout} ->
-          events = Map.put(events, key, {calltime, fun, timeout})
-          %Debouncer{deb | events: events}
-      end
-    end)
+    GenServer.cast(__MODULE__, {:immediate, key, fun, timeout})
   end
 
   @doc """
@@ -74,18 +63,7 @@ defmodule Debouncer do
   """
   def immediate2(key, fun \\ nil, timeout \\ 5000) when is_integer(timeout) and timeout >= 0 do
     {fun, timeout} = ensure_function(key, fun, timeout)
-
-    do_cast(fn deb = %Debouncer{events: events} ->
-      case Map.get(events, key) do
-        nil ->
-          new_event(deb, key, nil, timeout, timeout)
-          |> execute(key, fun)
-
-        {calltime, _fun, _timeout} ->
-          events = Map.put(events, key, {calltime, nil, timeout})
-          %Debouncer{deb | events: events}
-      end
-    end)
+    GenServer.cast(__MODULE__, {:immediate2, key, fun, timeout})
   end
 
   @doc """
@@ -95,10 +73,7 @@ defmodule Debouncer do
   """
   def delay(key, fun \\ nil, timeout \\ 5000) when is_integer(timeout) and timeout >= 0 do
     {fun, timeout} = ensure_function(key, fun, timeout)
-
-    do_cast(fn deb ->
-      new_event(deb, key, fun, timeout, nil)
-    end)
+    GenServer.cast(__MODULE__, {:delay, key, fun, timeout})
   end
 
   @doc """
@@ -108,17 +83,7 @@ defmodule Debouncer do
   """
   def apply(key, fun \\ nil, timeout \\ 5000) when is_integer(timeout) and timeout >= 0 do
     {fun, timeout} = ensure_function(key, fun, timeout)
-
-    do_cast(fn deb = %Debouncer{events: events} ->
-      case Map.get(events, key) do
-        nil ->
-          new_event(deb, key, fun, timeout, timeout)
-
-        {calltime, _fun, _timeout} ->
-          events = Map.put(events, key, {calltime, fun, timeout})
-          %Debouncer{deb | events: events}
-      end
-    end)
+    GenServer.cast(__MODULE__, {:apply, key, fun, timeout})
   end
 
   defp new_event(deb = %Debouncer{events: events}, key, fun, timeout, stall) do
@@ -152,25 +117,7 @@ defmodule Debouncer do
   repeat execution for `key`.
   """
   def cancel(key) do
-    do_cast(fn deb = %Debouncer{events: events, workers: workers} ->
-      events =
-        case Map.get(events, key) do
-          nil ->
-            events
-
-          {_calltime, _fun, _timeout} ->
-            Debouncer.Timer.cancel(key)
-            Map.delete(events, key)
-        end
-
-      workers =
-        case Map.get(workers, key) do
-          {pid, _fun, true} -> Map.put(workers, key, {pid, nil, false})
-          _ -> workers
-        end
-
-      %Debouncer{deb | events: events, workers: workers}
-    end)
+    GenServer.cast(__MODULE__, {:cancel, key})
   end
 
   @doc """
@@ -178,17 +125,7 @@ defmodule Debouncer do
   Active workers that are already running are allowed to finish.
   """
   def cancel_all do
-    do_cast(fn deb = %Debouncer{workers: workers} ->
-      Debouncer.Timer.clear()
-
-      workers =
-        Map.new(workers, fn
-          {key, {pid, _fun, true}} -> {key, {pid, nil, false}}
-          entry -> entry
-        end)
-
-      %Debouncer{deb | events: %{}, workers: workers}
-    end)
+    GenServer.cast(__MODULE__, :cancel_all)
   end
 
   @doc """
@@ -266,7 +203,7 @@ defmodule Debouncer do
 
   @doc false
   def start_link do
-    GenServer.start_link(__MODULE__, [], name: __MODULE__)
+    GenServer.start_link(__MODULE__, [], name: __MODULE__, hibernate_after: 5_000)
   end
 
   @doc false
@@ -276,8 +213,79 @@ defmodule Debouncer do
   end
 
   ######################## INTERNAL METHOD ####################
-  defp do_cast(fun) do
-    GenServer.cast(__MODULE__, fun)
+  def handle_cast({:immediate, key, fun, timeout}, deb = %Debouncer{events: events}) do
+    case Map.get(events, key) do
+      nil ->
+        {:noreply, new_event(deb, key, nil, timeout, timeout) |> execute(key, fun)}
+
+      {_calltime, ^fun, ^timeout} ->
+        {:noreply, deb}
+
+      {calltime, _fun, _timeout} ->
+        {:noreply, %Debouncer{deb | events: Map.put(events, key, {calltime, fun, timeout})}}
+    end
+  end
+
+  def handle_cast({:immediate2, key, fun, timeout}, deb = %Debouncer{events: events}) do
+    case Map.get(events, key) do
+      nil ->
+        {:noreply, new_event(deb, key, nil, timeout, timeout) |> execute(key, fun)}
+
+      {_calltime, nil, ^timeout} ->
+        {:noreply, deb}
+
+      {calltime, _fun, _timeout} ->
+        {:noreply, %Debouncer{deb | events: Map.put(events, key, {calltime, nil, timeout})}}
+    end
+  end
+
+  def handle_cast({:delay, key, fun, timeout}, deb) do
+    {:noreply, new_event(deb, key, fun, timeout, nil)}
+  end
+
+  def handle_cast({:apply, key, fun, timeout}, deb = %Debouncer{events: events}) do
+    case Map.get(events, key) do
+      nil ->
+        {:noreply, new_event(deb, key, fun, timeout, timeout)}
+
+      {_calltime, ^fun, ^timeout} ->
+        {:noreply, deb}
+
+      {calltime, _fun, _timeout} ->
+        {:noreply, %Debouncer{deb | events: Map.put(events, key, {calltime, fun, timeout})}}
+    end
+  end
+
+  def handle_cast({:cancel, key}, deb = %Debouncer{events: events, workers: workers}) do
+    events =
+      case Map.get(events, key) do
+        nil ->
+          events
+
+        {_calltime, _fun, _timeout} ->
+          Debouncer.Timer.cancel(key)
+          Map.delete(events, key)
+      end
+
+    workers =
+      case Map.get(workers, key) do
+        {pid, _fun, true} -> Map.put(workers, key, {pid, nil, false})
+        _ -> workers
+      end
+
+    {:noreply, %Debouncer{deb | events: events, workers: workers}}
+  end
+
+  def handle_cast(:cancel_all, deb = %Debouncer{workers: workers}) do
+    Debouncer.Timer.clear()
+
+    workers =
+      Map.new(workers, fn
+        {key, {pid, _fun, true}} -> {key, {pid, nil, false}}
+        entry -> entry
+      end)
+
+    {:noreply, %Debouncer{deb | events: %{}, workers: workers}}
   end
 
   def handle_cast({:due, ts, keys}, deb) do

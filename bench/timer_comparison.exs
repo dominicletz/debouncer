@@ -12,9 +12,10 @@ defmodule Debouncer.Bench do
     idle = measure_idle()
     latency = measure_latency()
     churn = measure_churn()
+    hot_key = measure_hot_key_flood()
     smoke = functional_smoke()
 
-    print_table(idle, latency, churn, smoke)
+    print_table(idle, latency, churn, hot_key, smoke)
   end
 
   defp implementation do
@@ -153,7 +154,49 @@ defmodule Debouncer.Bench do
     }
   end
 
-  defp print_table(idle, latency, churn, smoke) do
+  defp measure_hot_key_flood do
+    debouncer = Process.whereis(Debouncer)
+    iterations = 10_000
+
+    Debouncer.immediate(:bench_hot_closure, fn -> :ok end, 60_000)
+    Debouncer.sync()
+    {_, r0} = :erlang.process_info(debouncer, :reductions)
+    t0 = System.monotonic_time(:microsecond)
+
+    for _ <- 1..iterations do
+      Debouncer.immediate(:bench_hot_closure, fn -> :ok end, 60_000)
+    end
+
+    Debouncer.sync()
+    t1 = System.monotonic_time(:microsecond)
+    {_, r1} = :erlang.process_info(debouncer, :reductions)
+
+    mfa = {Process, :sleep, [0]}
+    Debouncer.immediate(:bench_hot_mfa, mfa, 60_000)
+    Debouncer.sync()
+    {_, r2} = :erlang.process_info(debouncer, :reductions)
+    t2 = System.monotonic_time(:microsecond)
+
+    for _ <- 1..iterations do
+      Debouncer.immediate(:bench_hot_mfa, mfa, 60_000)
+    end
+
+    Debouncer.sync()
+    t3 = System.monotonic_time(:microsecond)
+    {_, r3} = :erlang.process_info(debouncer, :reductions)
+
+    Debouncer.cancel_all()
+    Debouncer.sync()
+
+    %{
+      closure_ms: Float.round((t1 - t0) / 1000, 2),
+      closure_reductions: r1 - r0,
+      mfa_ms: Float.round((t3 - t2) / 1000, 2),
+      mfa_reductions: r3 - r2
+    }
+  end
+
+  defp print_table(idle, latency, churn, hot_key, smoke) do
     timer_row =
       case idle.timer do
         nil -> "| Idle Timer reductions     | n/a (polling) |"
@@ -172,6 +215,10 @@ defmodule Debouncer.Bench do
     | Latency max slack (ms)    | #{latency.max} |
     | Churn 500 workers (ms)    | #{churn.churn_ms} |
     | Churn Debouncer reductions| #{churn.reductions} |
+    | Hot-key closure 10k (ms)  | #{hot_key.closure_ms} |
+    | Hot-key closure 10k reds  | #{hot_key.closure_reductions} |
+    | Hot-key MFA 10k (ms)      | #{hot_key.mfa_ms} |
+    | Hot-key MFA 10k reds      | #{hot_key.mfa_reductions} |
     | events() x200 (ms) (#{churn.events_count}) | #{churn.events_ms} |
     | Smoke test counter        | #{smoke} |
     """)

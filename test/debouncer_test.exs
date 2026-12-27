@@ -632,4 +632,88 @@ defmodule DebouncerTest do
     # bidirectional call cycle with Debouncer.Timer.reconcile/3 calling Debouncer).
     refute_receive {:trace, ^deb_pid, :send, {:sync, _, _}, ^timer_pid}, 50
   end
+
+  def send_tag(pid, tag), do: send(pid, tag)
+
+  test "repeated identical MFA/timeout calls skip redundant state updates while preserving timeout updates" do
+    parent = self()
+    key = reset()
+    mfa = {__MODULE__, :send_tag, [parent, :mfa_fired]}
+
+    Debouncer.immediate(key, mfa, 120)
+    assert_receive :mfa_fired, 200
+    Debouncer.sync()
+
+    # First repeat call during the cooldown stores the queued callback;
+    # subsequent identical calls must keep the exact same entry without rewriting it.
+    Debouncer.immediate(key, mfa, 120)
+    Debouncer.sync()
+    state0 = :sys.get_state(Debouncer)
+    entry0 = Map.fetch!(state0.events, key)
+    assert elem(entry0, 1) == mfa
+
+    for _ <- 1..20 do
+      Debouncer.immediate(key, mfa, 120)
+    end
+
+    Debouncer.sync()
+    state1 = :sys.get_state(Debouncer)
+    assert Map.fetch!(state1.events, key) === entry0
+
+    # Changing the timeout on the same key must update the stored entry
+    Debouncer.immediate(key, mfa, 240)
+    Debouncer.sync()
+    state2 = :sys.get_state(Debouncer)
+    assert elem(Map.fetch!(state2.events, key), 2) == 240
+
+    # Same no-op guarantee for immediate2
+    key2 = reset()
+    Debouncer.immediate2(key2, mfa, 200)
+    assert_receive :mfa_fired, 200
+    Debouncer.sync()
+    entry2 = Map.fetch!(:sys.get_state(Debouncer).events, key2)
+
+    for _ <- 1..20 do
+      Debouncer.immediate2(key2, mfa, 200)
+    end
+
+    Debouncer.sync()
+    assert Map.fetch!(:sys.get_state(Debouncer).events, key2) === entry2
+
+    Debouncer.cancel(key)
+    Debouncer.cancel(key2)
+    Debouncer.sync()
+  end
+
+  test "repeated identical apply and delay calls work with MFA and timeout updates" do
+    parent = self()
+    key = reset()
+    mfa = {__MODULE__, :send_tag, [parent, :apply_fired]}
+
+    Debouncer.apply(key, mfa, 150)
+    Debouncer.sync()
+    entry0 = Map.fetch!(:sys.get_state(Debouncer).events, key)
+
+    for _ <- 1..10 do
+      Debouncer.apply(key, mfa, 150)
+    end
+
+    Debouncer.sync()
+    assert Map.fetch!(:sys.get_state(Debouncer).events, key) === entry0
+
+    Debouncer.apply(key, mfa, 300)
+    Debouncer.sync()
+    assert elem(Map.fetch!(:sys.get_state(Debouncer).events, key), 2) == 300
+    assert_receive :apply_fired, 400
+
+    delay_key = reset()
+    delay_mfa = {__MODULE__, :send_tag, [parent, :delay_fired]}
+    Debouncer.delay(delay_key, delay_mfa, 80)
+    Debouncer.delay(delay_key, delay_mfa, 80)
+    assert_receive :delay_fired, 300
+
+    Debouncer.cancel(key)
+    Debouncer.cancel(delay_key)
+    Debouncer.sync()
+  end
 end
